@@ -108,6 +108,13 @@ _TELEGRAM_IMAGE_EXT_TO_MIME = {
 
 MAX_COMMANDS_PER_SCOPE = 30
 
+# Bounded replay of pending Telegram updates after a gateway restart.
+# Updates older than this are dropped by _drop_stale_pending_update instead
+# of being replayed to the agent. Chosen to cover the observed outage shape
+# (network-error backoff maxes out at ~7 min before a fatal restart) with
+# headroom, while keeping an overnight-off box from answering a stale backlog.
+STALE_UPDATE_MAX_AGE_S = 900
+
 
 def check_telegram_requirements() -> bool:
     """Check if Telegram dependencies are available.
@@ -1968,6 +1975,31 @@ class TelegramAdapter(BasePlatformAdapter):
             self._bot = self._app.bot
             
             # Register handlers
+            #
+            # Stale-update guard (group=-1 runs before all other handlers).
+            # Startup polling no longer drops pending updates (see
+            # start_polling below), so messages sent while the gateway was
+            # briefly down are replayed instead of silently discarded. This
+            # guard bounds the replay: anything older than
+            # STALE_UPDATE_MAX_AGE_S is dropped so a long outage (e.g. the
+            # box powered off overnight) doesn't flood the agent with an
+            # ancient backlog. Fail-open by design — on any error the update
+            # passes through to the normal handlers.
+            try:
+                from telegram.ext import TypeHandler as _TypeHandler
+                self._app.add_handler(
+                    _TypeHandler(Update, self._drop_stale_pending_update),
+                    group=-1,
+                )
+                logger.info(
+                    "[%s] Stale-update guard active (bounded replay, cap %ds)",
+                    self.name, STALE_UPDATE_MAX_AGE_S,
+                )
+            except Exception as e:
+                logger.warning(
+                    "[%s] Stale-update guard unavailable (%s); "
+                    "pending updates replay unbounded", self.name, e,
+                )
             self._app.add_handler(TelegramMessageHandler(
                 filters.TEXT & ~filters.COMMAND,
                 self._handle_text_message
@@ -2080,9 +2112,17 @@ class TelegramAdapter(BasePlatformAdapter):
                 # Store reference for retry use in _handle_polling_conflict
                 self._polling_error_callback_ref = _polling_error_callback
 
+                # drop_pending_updates=False: replay messages sent while the
+                # gateway was down instead of silently discarding them. The
+                # network-error and conflict reconnect paths already preserve
+                # the backlog (see _handle_network_error / conflict retry);
+                # this startup path was the one that lost it — including after
+                # the MAX_NETWORK_RETRIES fatal-restart, i.e. exactly when an
+                # outage had queued messages. Bounded by the stale-update
+                # guard registered at handler setup (STALE_UPDATE_MAX_AGE_S).
                 await self._app.updater.start_polling(
                     allowed_updates=Update.ALL_TYPES,
-                    drop_pending_updates=True,
+                    drop_pending_updates=False,
                     error_callback=_polling_error_callback,
                 )
             
@@ -5769,6 +5809,42 @@ class TelegramAdapter(BasePlatformAdapter):
         consuming channel posts without ever building a gateway event.
         """
         return getattr(update, "effective_message", None) or getattr(update, "message", None)
+
+    async def _drop_stale_pending_update(self, update: Update, context: "ContextTypes.DEFAULT_TYPE") -> None:
+        """Bound the pending-update replay after a gateway restart.
+
+        Registered at group=-1 so it runs before all other handlers. With
+        ``drop_pending_updates=False`` on the startup path, Telegram replays
+        messages queued while the gateway was down. Messages younger than
+        ``STALE_UPDATE_MAX_AGE_S`` flow through and get answered; older ones
+        are dropped with a log line so a long outage doesn't dump an ancient
+        backlog on the agent (and the user).
+
+        Fail-open: if the update carries no usable timestamp or anything
+        errors, the update passes through — the worst case must be the old
+        behavior (message handled), never a lost fresh message.
+        """
+        try:
+            msg = self._effective_update_message(update)
+            date = getattr(msg, "date", None)
+            if date is None:
+                return  # no timestamp (e.g. callback query) — allow through
+            now = datetime.now(timezone.utc)
+            age = (now - date).total_seconds()
+            if age > STALE_UPDATE_MAX_AGE_S:
+                logger.info(
+                    "[%s] Dropping stale pending update (age %.0fs > cap %ds, "
+                    "chat=%s)", self.name, age, STALE_UPDATE_MAX_AGE_S,
+                    getattr(getattr(update, "effective_chat", None), "id", "?"),
+                )
+                from telegram.ext import ApplicationHandlerStop
+                raise ApplicationHandlerStop
+        except Exception as e:
+            from telegram.ext import ApplicationHandlerStop as _AHS
+            if isinstance(e, _AHS):
+                raise
+            logger.debug("[%s] Stale-update guard passthrough: %s", self.name, e)
+            return
 
     async def _handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming text messages.
