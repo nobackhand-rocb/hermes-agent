@@ -5825,10 +5825,26 @@ class TelegramAdapter(BasePlatformAdapter):
         behavior (message handled), never a lost fresh message.
         """
         try:
-            msg = self._effective_update_message(update)
-            date = getattr(msg, "date", None)
+            # Callback queries (inline button taps) carry no timestamp of
+            # their own — effective_message resolves to the bot message the
+            # keyboard is attached to, whose .date is when the BOT sent it,
+            # not when the user tapped. Ageing that out would silently eat
+            # live button presses on any message older than the cap. Exempt
+            # them entirely.
+            if getattr(update, "callback_query", None) is not None:
+                return
+            # Edited messages: .date is the ORIGINAL send time; the user's
+            # action is the edit. Age by edit_date when present.
+            edited = (getattr(update, "edited_message", None)
+                      or getattr(update, "edited_channel_post", None))
+            if edited is not None:
+                date = (getattr(edited, "edit_date", None)
+                        or getattr(edited, "date", None))
+            else:
+                msg = self._effective_update_message(update)
+                date = getattr(msg, "date", None)
             if date is None:
-                return  # no timestamp (e.g. callback query) — allow through
+                return  # no usable timestamp — allow through
             now = datetime.now(timezone.utc)
             age = (now - date).total_seconds()
             if age > STALE_UPDATE_MAX_AGE_S:
